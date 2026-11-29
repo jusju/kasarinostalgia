@@ -238,7 +238,7 @@ STATIONS = (
     ("Kasari", "lahde", STATION),
     ("Nostalgia", "nostalgia", NOSTALGIA),
     ("HitMix", "hitmix", "https://aud-stream-hitmix.nm-elemental.nelonenmedia.fi/playlist-256000.m3u8"),
-    ("Iskelmä", "iskelma", "https://streaming.radioplay.fi/fi_iskelma_64.aac"),
+    ("Iskelmä", "iskelma", "https://stream-redirect.bauermedia.fi/iskelma/iskelma_64.aac?aw_0_1st.bauer_loggedin=false&aw_0_1st.playerid=BMUK_tunein"),
     ("POPfm", "popfm", "https://stream.rcs.revma.com/hr92cvyzz2nwv"),
 )
 PREFERRED_MUSIC = {i for i, (name, _, _) in enumerate(STATIONS) if name in ("Kasari", "Nostalgia")}
@@ -324,7 +324,7 @@ def news_hour(at):
 
 
 def news_window(at):
-    return at - news_hour(at) * 3600 <= 240
+    return at - news_hour(at) * 3600 <= 600
 
 
 class OpeningMonitor:
@@ -409,14 +409,18 @@ LABELS = {"puhe": "puhetta", "musiikki": "musiikkia", "mainos/tunnari": "mainos 
           "puhe musiikin päällä": "puhetta musiikin päällä (mahdollinen mainos)", "muu": "epäselvä"}
 
 NEWS_INTRO = re.compile(
-    r"\b(uutiset|uutisotsikot|pääuutiset|pääuutisaiheet|uutisaiheet)\b|"
-    r"\b(uutisissa tänään|uutiset toimitt\w*|uutistoimituksesta)\b", re.I)
-PROMO = re.compile(r"\b(kohta|seuraavaksi|jälkeen|tarjoaa|sponsoroi)\b", re.I)
+    r"\b(uu[td]iset|radiouutiset|uutisotsikot|pääuutiset|pääuutisaiheet|uutisaiheet)\b|"
+    r"\b(STT:n uutisia|uutisissa tänään|uutiset toimitt\w*|uutistoimituksesta)\b", re.I)
+PROMO = re.compile(r"\b(?:uutis(?:et|ia)\s+(?:kohta|myöhemmin|seuraavaksi)|uutisten\s+jälkeen|(?:kohta|seuraavaksi)\s+(?:kuulet\s+)?(?:STT:n\s+)?uutiset|uutiset\s+(?:tarjoaa|sponsoroi))\b", re.I)
 
 
 NEWS_CUE = re.compile(
-    r"\b(STT|uutistoimisto\w*|uutistoimittaja\w*|uutislähety\w*|uutisankkuri\w*|"
+    r"\b(STT|äs tee tee|suomen tietotoimisto|uutistoimisto\w*|uutistoimittaja\w*|uutislähety\w*|uutisankkuri\w*|"
     r"uutistenlukija\w*|uutisaihei\w*|uutisstudio\w*)\b", re.I)
+# A mid-bulletin report can still be recognised if its opening jingle was missed.
+NEWS_REPORT = re.compile(
+    r"\b(?:poliisin|pelastuslaitoksen|hätäkeskuksen|ulkoministeriön|tilastokeskuksen) mukaan\b|"
+    r"\b(?:poliisi (?:tutkii|tiedottaa)|eduskunta (?:äänesti|hyväksyi))\b", re.I)
 BULLETINS = ("uutiset", "todennäköiset uutiset")
 
 
@@ -487,7 +491,7 @@ def phrases(words):
     return [" ".join(words[i:i+4]) for i in range(len(words)-3)]
 
 
-NEWS_END = re.compile(r"\b(tässä olivat (?:tämän (?:tunnin|hetken) )?uutiset|"
+NEWS_END = re.compile(r"\b(tässä olivat (?:STT:n )?(?:tämän (?:tunnin|hetken) )?uutiset|"
                       r"tässä kaikki (?:tämän tunnin )?uutisista|uutislähetys päättyy)\b", re.I)
 
 
@@ -622,7 +626,7 @@ class Speech:
             opening = (intro, "uutiset")
         else:
             opening = next(((int(p.start / STEP), "todennäköiset uutiset") for p in parts
-                            if NEWS_CUE.search(p.text) and not PROMO.search(p.text)), None)
+                            if (NEWS_CUE.search(p.text) or NEWS_REPORT.search(p.text)) and not PROMO.search(p.text)), None)
         closing = next((min(len(group)-1, max(0, math.ceil(p.end / STEP)-1))
                         for p in parts if NEWS_END.search(p.text)), None)
         return opening, ads, closing
@@ -645,15 +649,14 @@ class Programme:
         self.bulletin = "uutiset"
         self.ended_hour = None
         self.music_in_news = 0
-        self.preferred = station in ("Kasari", "Nostalgia")
         self.gaps = 0
         self.music_run = 0
         self.in_song = False
 
     def label(self, group, ahead):
         intro, ads, closing = None, set(), None
-        if any(b.kind == "puhe" for b in group):
-            protected = any(news_window(b.at) or self.hour == news_hour(b.at) for b in group)
+        protected = any(news_window(b.at) or self.hour == news_hour(b.at) for b in group)
+        if protected or any(b.kind == "puhe" for b in group):
             try:
                 intro, ads, closing = self.news.analyse(self.station, group, protected)
             except (OSError, ValueError, RuntimeError) as exc:
@@ -663,18 +666,12 @@ class Programme:
                 group[index].kind = "mainos"
         for i, b in enumerate(group):
             hour = news_hour(b.at)
-            following = (group[i:] + ahead)[:5]
-            # Speech and time together can identify an opening Whisper missed.
-            offset = b.at - hour * 3600
-            likely = (self.preferred and -10 <= offset <= 150 and b.kind == "puhe"
-                      and sum(x.kind == "puhe" for x in following) >= 4
-                      and all(x.kind not in ("mainos", "mainos/tunnari") for x in following))
             opening = intro[1] if intro and i == intro[0] else None
-            if self.ended_hour != hour and i not in ads and news_window(b.at):
-                if opening or (likely and self.hour != hour):
-                    self.bulletin = opening or "todennäköiset uutiset"
-                    self.hour = hour
-                    self.gaps = self.music_in_news = 0
+            if (opening and self.ended_hour != hour and i not in ads and news_window(b.at)
+                    and self.hour != hour):
+                self.bulletin = opening
+                self.hour = hour
+                self.gaps = self.music_in_news = 0
             if self.hour == hour:
                 self.gaps = 0 if b.kind == "puhe" else self.gaps + 1
                 self.music_in_news = self.music_in_news + 1 if b.kind == "musiikki" else 0
@@ -819,7 +816,7 @@ class Channel(threading.Thread):
                             if kind == "puhe musiikin päällä":
                                 kind = "puhe"
                             at = time.time() - (time.monotonic() - self.epoch - slot * STEP)
-                            if self.name in ("Kasari", "Nostalgia"):
+                            if news_window(at) or tracker.hour == news_hour(at) or self.name in ("Kasari", "Nostalgia"):
                                 with self.lock:
                                     self.recent_audio[slot] = (at, pcm, kind)
                                     if len(self.recent_audio) > 32:
@@ -864,7 +861,7 @@ class Channel(threading.Thread):
     def news_pending(self, slot):
         with self.lock:
             raw = self.recent_audio.get(slot)
-            return slot not in self.ready and raw and news_window(raw[0]) and raw[2] == "puhe"
+            return slot not in self.ready and raw and news_window(raw[0])
 
     def has_news_audio(self, slot):
         with self.lock:
@@ -879,11 +876,6 @@ class Channel(threading.Thread):
             if block is None and raw is not None:
                 if locked:
                     return raw[0], raw[1], "uutisten ääni"
-                if raw[2] == "puhe" and -10 <= raw[0] - news_hour(raw[0])*3600 <= 150:
-                    upcoming = [self.recent_audio.get(slot+j) for j in range(1,5)]
-                    if (sum(bool(b and b[2] == "puhe") for b in upcoming) >= 3
-                            and not any(b and b[2] == "mainos/tunnari" for b in upcoming)):
-                        return raw[0], raw[1], "todennäköiset uutiset"
             return block
 
     def stop(self):
@@ -906,8 +898,12 @@ class Selector:
             if current and current[2] in (*BULLETINS, "uutisten ääni") and news_hour(current[0]) == self.news_hour:
                 self.gap = 0
                 return self.station
-            self.gap += 1
-            if self.gap >= 4:
+            if current is None:
+                self.gap += 1
+                if self.gap >= 4:
+                    # Lost audio before the end. Allow another recognised feed.
+                    self.station = self.news_hour = None
+            else:
                 self.station = None
 
         # Look at every station before choosing music, even Kasari's.
@@ -1047,13 +1043,13 @@ def play(args, status, warmup):
                 break
             # At the hour give a late transcription a chance before consuming the slot.
             # During an active preferred bulletin the original PCM can play immediately.
-            if select.station is None and any(channels[i].news_pending(slot) for i in PREFERRED_MUSIC):
+            if select.station is None and any(ch.news_pending(slot) for ch in channels):
                 deadline = time.monotonic() + 3
                 while (time.monotonic() < deadline and
-                       any(channels[i].news_pending(slot) for i in PREFERRED_MUSIC)):
+                       any(ch.news_pending(slot) for ch in channels)):
                     if status.closed.wait(.05):
                         return
-            if select.station in PREFERRED_MUSIC:
+            if select.station is not None:
                 locked = channels[select.station]
                 deadline = time.monotonic() + 4
                 while not locked.has_news_audio(slot) and not locked.done and time.monotonic() < deadline:
@@ -1072,8 +1068,11 @@ def play(args, status, warmup):
             else:
                 _, pcm, kind = blocks[station]
                 name = f"{channels[station].name} – {kind}"
-            status.playing(name)
             player.stdin.write(pcm.tobytes())
+            at = next((b[0] for b in blocks if b), time.time() - delay)
+            if news_window(at) and select.news_hour != news_hour(at):
+                name += " | Uutiset=etsitään"
+            status.playing(name)
             slot += 1
     finally:
         for ch in channels:
