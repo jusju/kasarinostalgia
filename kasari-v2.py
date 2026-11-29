@@ -10,7 +10,9 @@ Puhe kirjataan puheloki.txt-tiedostoon. Mainosepäilyjen kanavat, lähetysajat j
 kestoarviot löytyvät sarkainerotellusta mainokset.txt-tiedostosta. Kahdeksan tai useamman sanan
 toistuva tekstiosuus voi merkitä mainosta. Uutisikkunasta ei opetella mainoksia.
 Soitin tarkkailee viittä lähetystä rinnakkain ja näyttää kanava-arviot sekunnin välein.
-Kasarin tai Nostalgian vahvistettu kappale saa soida loppuun, elleivät uutiset ala.
+Kasarin ja Nostalgian kappaleet soivat tunnistettuun loppuun asti. Toisen kanavan
+uutislähetys voidaan puskuroida kappaleen ajaksi. --puskuri 60 asettaa viiveeksi
+vähintään 60 sekuntia (oletus 30).
 Tasatunnin alussa se etsii suomenkielisestä puheesta uutisavausta.
 Jos soitettavaa ei tunnisteta, se säveltää rauhallista instrumentaalikantria.
 Valinnainen sähköpostihyväksyntä otetaan käyttöön komennolla python kasari-v2.py --rights.
@@ -656,7 +658,7 @@ class Programme:
     def label(self, group, ahead):
         intro, ads, closing = None, set(), None
         protected = any(news_window(b.at) or self.hour == news_hour(b.at) for b in group)
-        if protected or any(b.kind == "puhe" for b in group):
+        if any(b.kind == "puhe" or (protected and b.kind != "musiikki") for b in group):
             try:
                 intro, ads, closing = self.news.analyse(self.station, group, protected)
             except (OSError, ValueError, RuntimeError) as exc:
@@ -683,10 +685,10 @@ class Programme:
                 self.music_run >= self.minimum or
                 self.music_run + leading_music(future[1:]) >= self.minimum)
             following = group[i+1:] + ahead
-            if self.in_song and b.kind == "muu":
-                # Bridge up to two uncertain seconds only if music follows directly.
-                for later in following[:2]:
-                    if later.kind != "muu":
+            if self.in_song and b.kind in ("muu", "puhe"):
+                # Keep brief spoken lyrics or uncertain sounds inside an established song.
+                for later in following[:4]:
+                    if later.kind not in ("muu", "puhe"):
                         song = later.kind == "musiikki"
                         break
             elif self.in_song and b.kind == "musiikki":
@@ -708,9 +710,13 @@ def leading_music(items):
     return duration
 
 
-def live_blocks(pipe, closed):
+def playback_delay(args):
+    return max(args.puskuri, GROUP + 2 + max(4, args.count - 1) * STEP)
+
+
+def live_blocks(pipe, closed, capacity=8):
     """Continuously drain one decoder even when local speech analysis is slow."""
-    pending = deque(maxlen=8)
+    pending = deque(maxlen=capacity)
     changed = threading.Condition()
     finished = False
     errors = []
@@ -756,6 +762,8 @@ class Channel(threading.Thread):
         self.status = status
         self.ready = {}
         self.recent_audio = {}
+        self.delay = playback_delay(args)
+        self.buffer_slots = math.ceil(self.delay / STEP) + 20
         self.lock = threading.Lock()
         self.closed = threading.Event()
         self.proc = None
@@ -785,7 +793,7 @@ class Channel(threading.Thread):
                     try:
                         slot = None
                         previous = -1
-                        for sequence, captured, raw in live_blocks(proc.stdout, self.closed):
+                        for sequence, captured, raw in live_blocks(proc.stdout, self.closed, self.buffer_slots):
                             now = round((captured - self.epoch) / STEP)
                             skipped = sequence - previous - 1
                             if skipped:
@@ -794,7 +802,8 @@ class Channel(threading.Thread):
                                     opening.history = np.empty(0, dtype=np.float32)
                                     opening.frames += skipped * FRAMES * 1000 // RATE
                             previous = sequence
-                            if slot is None or skipped or now - slot > 3:
+                            # Preserve the audio timeline across stalls the playout buffer can cover.
+                            if slot is None or skipped or (now - slot) * STEP >= self.delay:
                                 waiting.clear()
                                 tracker = Programme(self.news, self.args.count, self.name)
                                 slot = now
@@ -818,15 +827,15 @@ class Channel(threading.Thread):
                             at = time.time() - (time.monotonic() - self.epoch - slot * STEP)
                             if news_window(at) or tracker.hour == news_hour(at) or self.name in ("Kasari", "Nostalgia"):
                                 with self.lock:
-                                    self.recent_audio[slot] = (at, pcm, kind)
-                                    if len(self.recent_audio) > 32:
+                                    self.recent_audio[slot] = (at, pcm, kind, run)
+                                    if len(self.recent_audio) > self.buffer_slots:
                                         del self.recent_audio[min(self.recent_audio)]
                             waiting.append((slot, Block(at, pcm, kind, wave)))
                             slot += 1
                             while waiting:
                                 first = waiting[0][1]
                                 batch_size = GROUP if news_window(first.at) or first.kind == "puhe" else 1
-                                if len(waiting) < batch_size + self.args.count - 1:
+                                if len(waiting) < batch_size + max(4, self.args.count - 1):
                                     break
                                 self.publish(waiting, tracker, batch_size)
                         while waiting and not self.closed.is_set():
@@ -850,22 +859,13 @@ class Channel(threading.Thread):
         with self.lock:
             for (slot, _), result in zip(batch, labels):
                 self.ready[slot] = result
-            while len(self.ready) > 96:
+            while len(self.ready) > self.buffer_slots:
                 del self.ready[min(self.ready)]
         del waiting[:len(batch)]
 
     def has_buffered_audio(self):
         with self.lock:
             return bool(self.ready)
-
-    def news_pending(self, slot):
-        with self.lock:
-            raw = self.recent_audio.get(slot)
-            return slot not in self.ready and raw and news_window(raw[0])
-
-    def has_news_audio(self, slot):
-        with self.lock:
-            return slot in self.ready or slot in self.recent_audio
 
     def take(self, slot, locked=False):
         with self.lock:
@@ -876,6 +876,8 @@ class Channel(threading.Thread):
             if block is None and raw is not None:
                 if locked:
                     return raw[0], raw[1], "uutisten ääni"
+                if raw[2] == "musiikki" and raw[3] >= self.args.puhe:
+                    return raw[0], raw[1], "musiikki"
             return block
 
     def stop(self):
@@ -891,6 +893,12 @@ class Selector:
         self.station = None
         self.song_station = None
         self.gap = 0
+
+    def may_interrupt(self, index, blocks):
+        current = blocks[self.song_station] if self.song_station is not None else None
+        if not current or current[2] != "musiikki":
+            return True
+        return self.song_station not in PREFERRED_MUSIC and index in PREFERRED_MUSIC
 
     def choose(self, blocks):
         if self.station is not None:
@@ -909,7 +917,8 @@ class Selector:
         # Look at every station before choosing music, even Kasari's.
         for kind in BULLETINS:
             for index, block in enumerate(blocks):
-                if block and block[2] == kind and news_hour(block[0]) != self.news_hour:
+                if (block and block[2] == kind and news_hour(block[0]) != self.news_hour
+                        and self.may_interrupt(index, blocks)):
                     self.song_station = None
                     self.station, self.news_hour = index, news_hour(block[0])
                     self.gap = 0
@@ -917,15 +926,62 @@ class Selector:
         if self.song_station is not None:
             current = blocks[self.song_station]
             if current and current[2] == "musiikki":
+                if self.song_station not in PREFERRED_MUSIC:
+                    for i, block in enumerate(blocks):
+                        if i in PREFERRED_MUSIC and block and block[2] == "musiikki":
+                            self.song_station = i
+                            break
                 return self.song_station
             self.song_station = None
 
         for i, block in enumerate(blocks):
             if block and block[2] == "musiikki":
-                if i in PREFERRED_MUSIC:
-                    self.song_station = i
+                self.song_station = i
                 return i
         return None
+
+
+class BufferedBulletin:
+    """Hold one recognised bulletin when another channel's song has priority."""
+    def __init__(self):
+        self.station = None
+        self.audio = deque()
+        self.recording = False
+        self.playing = False
+
+    def route(self, blocks, selector):
+        if self.station is None and selector.station is None:
+            for kind in BULLETINS:
+                for i, b in enumerate(blocks):
+                    if (b and b[2] == kind and news_hour(b[0]) != selector.news_hour
+                            and not selector.may_interrupt(i, blocks)):
+                        self.station, self.recording = i, True
+                        break
+                if self.recording:
+                    break
+        if self.recording:
+            b = blocks[self.station]
+            if (b and b[2] in (*BULLETINS, "uutisten ääni") and
+                    (not self.audio or news_hour(b[0]) == news_hour(self.audio[0][0]))):
+                self.audio.append(b)
+            else:
+                self.recording = False
+        if self.audio and (self.playing or selector.may_interrupt(self.station, blocks)):
+            self.playing = True
+            station = self.station
+            b = self.audio.popleft()
+            selector.song_station = None
+            selector.news_hour = news_hour(b[0])
+            if not self.audio and not self.recording:
+                self.station, self.playing = None, False
+            return station, b
+        if not self.audio and not self.recording:
+            self.station, self.playing = None, False
+        station = selector.choose(blocks)
+        if selector.station is not None and self.station is not None:
+            self.audio.clear()
+            self.station, self.recording = None, False
+        return station, blocks[station] if station is not None else None
 
 
 class Country:
@@ -1030,43 +1086,30 @@ def play(args, status, warmup):
                                "-probesize", "32", "-analyzeduration", "1",
                                "-f", "s16le", "-sample_rate", str(RATE),
                                "-ch_layout", "stereo", "-i", "-"], stdin=subprocess.PIPE, creationflags=NO_WINDOW)
-    country, select = Country(), Selector()
+    country, select, bulletin = Country(), Selector(), BufferedBulletin()
     status.playing("puskuroidaan")
-    delay = GROUP + 2 + (args.count - 1) * STEP  # room for news analysis without pausing at the hour
+    delay = playback_delay(args)
     slot = max(0, int((time.monotonic() - epoch - delay) / STEP))
     started = False
     try:
-        print("Puskuroidaan kanavat. Lopeta painamalla Ctrl+C.", flush=True)
+        print(f"Puskuroidaan kanavat ({delay:g} s). Lopeta painamalla Ctrl+C.", flush=True)
         while True:
-            target = epoch + delay + slot * STEP
+            # Keep two seconds queued at the device to absorb scheduling jitter.
+            target = epoch + delay + slot * STEP + (0 if started else 2 * STEP)
             if status.closed.wait(max(0, target - time.monotonic())):
                 break
-            # At the hour give a late transcription a chance before consuming the slot.
-            # During an active preferred bulletin the original PCM can play immediately.
-            if select.station is None and any(ch.news_pending(slot) for ch in channels):
-                deadline = time.monotonic() + 3
-                while (time.monotonic() < deadline and
-                       any(ch.news_pending(slot) for ch in channels)):
-                    if status.closed.wait(.05):
-                        return
-            if select.station is not None:
-                locked = channels[select.station]
-                deadline = time.monotonic() + 4
-                while not locked.has_news_audio(slot) and not locked.done and time.monotonic() < deadline:
-                    if status.closed.wait(.05):
-                        return
-            blocks = [ch.take(slot, i == select.station) for i, ch in enumerate(channels)]
-            if all(ch.done and not ch.ready for ch in channels) and not any(blocks):
+            blocks = [ch.take(slot, i == select.station or (bulletin.recording and i == bulletin.station)) for i, ch in enumerate(channels)]
+            if all(ch.done and not ch.ready for ch in channels) and not any(blocks) and not bulletin.audio:
                 break
             if not started and not any(blocks) and any(ch.has_buffered_audio() for ch in channels):
                 slot += 1
                 continue
             started = True
-            station = select.choose(blocks)
+            station, selected = bulletin.route(blocks, select)
             if station is None:
                 pcm, name = country.next(), "Kantri"
             else:
-                _, pcm, kind = blocks[station]
+                _, pcm, kind = selected
                 name = f"{channels[station].name} – {kind}"
             player.stdin.write(pcm.tobytes())
             at = next((b[0] for b in blocks if b), time.time() - delay)
@@ -1094,6 +1137,8 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(allow_abbrev=False, description="Viiden kanavan musiikki ja yhdet ensisijaiset tasatuntiuutiset.")
     for name, option, url in STATIONS:
         p.add_argument("--" + option, default=url, help=f"{name}: äänivirta tai tiedosto")
+    p.add_argument("--puskuri", type=int, default=30, metavar="SEKUNTIA",
+                   help="Toistoviive 15–120 s (oletus 30 s)")
     p.add_argument("--kynnys", type=float, default=.35, help="Ääniluokan vähimmäispistemäärä")
     p.add_argument("--musiikki", "--puhe", dest="puhe", type=float, default=5,
                    help="Musiikin vahvistusaika sekunteina (oletus 5)")
@@ -1105,6 +1150,8 @@ if __name__ == "__main__":
     args = p.parse_args()
     if not (0 < args.puhe <= 60 and 0 < args.kynnys <= 1):
         p.error("Vahvistusaika on 0–60 sekuntia ja kynnys 0–1, molemmat yli nollan.")
+    if not 15 <= args.puskuri <= 120:
+        p.error("--puskuri on 15–120 sekuntia.")
     args.count = max(1, math.ceil(args.puhe / STEP))
     status = Status()
     warmup = None if args.nayta_loki else RadioWarmup(args, status)
